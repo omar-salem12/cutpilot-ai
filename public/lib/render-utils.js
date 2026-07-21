@@ -4,6 +4,35 @@ export function transitionOpacity(type, elapsedSeconds) {
   return Math.max(0, Math.min(1, 1 - (Math.max(0, elapsedSeconds) / duration)));
 }
 
+export function shouldStopRender(elapsedSeconds, expectedDuration) {
+  return Number.isFinite(elapsedSeconds)
+    && Number.isFinite(expectedDuration)
+    && expectedDuration > 0
+    && elapsedSeconds >= expectedDuration;
+}
+
+export function durationWithinTolerance(actualDuration, expectedDuration, tolerance = 1) {
+  return Number.isFinite(actualDuration)
+    && Number.isFinite(expectedDuration)
+    && Math.abs(actualDuration - expectedDuration) < tolerance;
+}
+
+export function createStopController(stop) {
+  let requested = false;
+  let requestedAt = null;
+  return {
+    request(atSeconds) {
+      if (requested) return false;
+      requested = true;
+      requestedAt = atSeconds;
+      stop();
+      return true;
+    },
+    get requested() { return requested; },
+    get requestedAt() { return requestedAt; },
+  };
+}
+
 export function drawVideoContain(ctx, video, width, height) {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, width, height);
@@ -44,4 +73,3 @@ function wrapCanvasText(ctx, text, x, y, maxWidth, lineHeight) {
   const start = y - ((lines.length - 1) * lineHeight) / 2;
   lines.forEach((value, index) => ctx.fillText(value, x, start + index * lineHeight));
 }
-

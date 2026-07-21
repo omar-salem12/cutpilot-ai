@@ -1,7 +1,7 @@
 import { applyLocalCommand } from './lib/editor.js';
 import { applyOperations, createOperation, timelineDuration, validateTimeline } from './lib/edl-engine.js';
 import { EdlHistory } from './lib/history.js';
-import { drawTextOverlay, drawVideoContain, transitionOpacity } from './lib/render-utils.js';
+import { createStopController, drawTextOverlay, drawVideoContain, durationWithinTolerance, shouldStopRender, transitionOpacity } from './lib/render-utils.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -13,7 +13,7 @@ const els = {
   masterPrompt: $('masterPrompt'), generateBtn: $('generateBtn'), aiSummary: $('aiSummary'), chatLog: $('chatLog'), chatInput: $('chatInput'), chatSend: $('chatSend'),
   directorVideoType: $('directorVideoType'), directorStyle: $('directorStyle'), directorDuration: $('directorDuration'), buildDirectorBtn: $('buildDirectorBtn'), directorPlan: $('directorPlan'),
   renderModal: $('renderModal'), renderTitle: $('renderTitle'), renderMessage: $('renderMessage'), renderProgress: $('renderProgress'), renderPercent: $('renderPercent'), closeModal: $('closeModal'),
-  decisionsList: $('decisionsList'), renderCanvas: $('renderCanvas'), renderVideo: $('renderVideo'), cancelRender: $('cancelRender'), toast: $('toast'),
+  decisionsList: $('decisionsList'), renderCanvas: $('renderCanvas'), cancelRender: $('cancelRender'), toast: $('toast'),
 };
 
 const history = new EdlHistory();
@@ -630,16 +630,23 @@ async function renderExport() {
   setRenderProgress(0);
 
   try {
-    const blob = await renderTimelineToWebM((p) => setRenderProgress(p));
+    const { blob, diagnostics } = await renderTimelineToWebM((p) => setRenderProgress(p));
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `${slugify(els.projectTitle.textContent || 'cutpilot-edit')}.webm`;
     a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     els.renderTitle.textContent = 'Render complete';
     const sizeMb = (blob.size / (1024 * 1024)).toFixed(2);
-    els.renderMessage.textContent = `Your ${sizeMb} MB WebM was exported locally with timeline transitions. No footage was uploaded for rendering.`;
+    els.renderMessage.innerHTML = [
+      `Expected timeline duration: ${diagnostics.expectedTimelineDuration.toFixed(2)} seconds`,
+      `Observed exported media duration: ${diagnostics.observedMediaDuration.toFixed(2)} seconds`,
+      `Actual rendering elapsed time: ${diagnostics.actualRenderingElapsed.toFixed(2)} seconds`,
+      `Recorder stop requested at: ${diagnostics.recorderStopRequestedAt.toFixed(2)} seconds`,
+      `Recorder stopped at: ${diagnostics.recorderStoppedAt.toFixed(2)} seconds`,
+      `Generated Blob size: ${sizeMb} MB`,
+    ].join('<br>');
     els.closeModal.classList.remove('hidden');
     els.cancelRender.classList.add('hidden');
     setRenderProgress(1);
@@ -653,114 +660,240 @@ async function renderExport() {
     toast(error.message, !cancelled);
   } finally {
     state.rendering = false;
+    state.renderCancelled = false;
+    els.cancelRender.classList.add('hidden');
   }
-}
-
-let renderAudioGraph = null;
-async function getRenderAudioStream(video) {
-  if (renderAudioGraph) return renderAudioGraph.destination.stream;
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtx) return null;
-  const context = new AudioCtx();
-  await context.resume();
-  const source = context.createMediaElementSource(video);
-  const destination = context.createMediaStreamDestination();
-  source.connect(destination);
-  renderAudioGraph = { context, source, destination };
-  return destination.stream;
 }
 
 async function renderTimelineToWebM(onProgress) {
   const canvas = els.renderCanvas;
   const ctx = canvas.getContext('2d');
-  const video = els.renderVideo;
-  video.muted = false;
-  video.volume = 1;
+  const timeline = state.timeline.map((item) => ({ ...item }));
+  const sources = mediaById();
+  validateTimeline(timeline, sources);
+  const expectedTimelineDuration = timelineDuration(timeline);
+  if (expectedTimelineDuration <= 0) throw new Error('Cannot render an empty timeline.');
+
+  const videos = await prepareRenderVideos(timeline, sources);
+  const audioGraph = await createRenderAudioMix(videos).catch(() => null);
   const canvasStream = canvas.captureStream(30);
-  const audioStream = await getRenderAudioStream(video).catch(() => null);
-  if (audioStream) for (const track of audioStream.getAudioTracks()) canvasStream.addTrack(track);
+  const audioStream = audioGraph?.destination.stream || null;
+  if (audioStream) for (const track of audioStream.getAudioTracks()) canvasStream.addTrack(track.clone());
 
   const mimeType = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
     .find((type) => MediaRecorder.isTypeSupported(type)) || '';
   const recorder = new MediaRecorder(canvasStream, mimeType ? { mimeType, videoBitsPerSecond: 5_000_000 } : undefined);
   const chunks = [];
+  let recorderStarted = false;
+  let animationFrameId = null;
+  let recordingStartedAt = 0;
+  let recorderStoppedAt = 0;
+  let activeVideo = null;
+  const segmentTimings = [];
+  let renderDeadlineTimer = null;
+  let abortActiveSegment = null;
+  let deadlineReached = false;
   recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
   const stopped = new Promise((resolve, reject) => {
-    recorder.onstop = resolve;
+    recorder.onstop = () => {
+      recorderStoppedAt = activeRecordingSeconds(recordingStartedAt);
+      resolve();
+    };
     recorder.onerror = () => reject(recorder.error || new Error('MediaRecorder failed'));
   });
-  recorder.start(500);
+  const stopController = createStopController(() => {
+    if (recorder.state !== 'inactive') recorder.stop();
+  });
 
   try {
-  validateTimeline(state.timeline, mediaById());
-  const total = timelineDuration(state.timeline);
-  let completed = 0;
-  const previousFrame = document.createElement('canvas');
-  previousFrame.width = canvas.width;
-  previousFrame.height = canvas.height;
-  const previousCtx = previousFrame.getContext('2d');
-  for (let itemIndex = 0; itemIndex < state.timeline.length; itemIndex += 1) {
-    if (state.renderCancelled) {
-      throw new Error('Render cancelled. No partial file was downloaded.');
+    const previousFrame = document.createElement('canvas');
+    previousFrame.width = canvas.width;
+    previousFrame.height = canvas.height;
+    const previousCtx = previousFrame.getContext('2d');
+    let completed = 0;
+
+    recorder.start(250);
+    recorderStarted = true;
+    recordingStartedAt = performance.now();
+    renderDeadlineTimer = setTimeout(() => {
+      deadlineReached = true;
+      abortActiveSegment?.();
+    }, expectedTimelineDuration * 1000);
+
+    for (let itemIndex = 0; itemIndex < timeline.length; itemIndex += 1) {
+      if (state.renderCancelled) throw new Error('Render cancelled. No partial file was downloaded.');
+      const item = timeline[itemIndex];
+      const media = sources[item.sourceId];
+      if (!media) throw new Error(`Render stopped: source clip ${item.sourceId} is missing.`);
+      const video = videos[itemIndex];
+      const clipDuration = item.end - item.start;
+      const segmentStartedAt = performance.now();
+      activeVideo = video;
+      await video.play();
+      await new Promise((resolve) => {
+        let finished = false;
+        const segmentTimeout = setTimeout(
+          () => finishSegment(),
+          Math.max(0, (clipDuration * 1000) - (performance.now() - segmentStartedAt)),
+        );
+        const finishSegment = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(segmentTimeout);
+          if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
+          animationFrameId = null;
+          video.pause();
+          abortActiveSegment = null;
+          resolve();
+        };
+        abortActiveSegment = finishSegment;
+        const draw = (now) => {
+          const segmentElapsed = Math.min(clipDuration, Math.max(0, (now - segmentStartedAt) / 1000));
+          const elapsedRenderTime = completed + segmentElapsed;
+          if (state.renderCancelled) return finishSegment();
+
+          drawVideoContain(ctx, video, canvas.width, canvas.height);
+          if (itemIndex > 0 && item.transition === 'fade' && segmentElapsed < 0.45) {
+            ctx.save();
+            ctx.globalAlpha = transitionOpacity('fade', segmentElapsed);
+            ctx.drawImage(previousFrame, 0, 0, canvas.width, canvas.height);
+            ctx.restore();
+          } else if (item.transition === 'dip' && segmentElapsed < 0.3) {
+            ctx.fillStyle = `rgba(0,0,0,${transitionOpacity('dip', segmentElapsed)})`;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+          }
+          if (item.textOverlay) drawTextOverlay(ctx, item.textOverlay, canvas.width, canvas.height);
+          onProgress(Math.min(0.99, elapsedRenderTime / expectedTimelineDuration));
+
+          if (segmentElapsed >= clipDuration
+            || shouldStopRender(elapsedRenderTime, expectedTimelineDuration)
+            || shouldStopRender(activeRecordingSeconds(recordingStartedAt), expectedTimelineDuration)) return finishSegment();
+          animationFrameId = requestAnimationFrame(draw);
+        };
+        animationFrameId = requestAnimationFrame(draw);
+      });
+      segmentTimings.push((performance.now() - segmentStartedAt) / 1000);
+
+      if (state.renderCancelled) throw new Error('Render cancelled. No partial file was downloaded.');
+      previousCtx.clearRect(0, 0, previousFrame.width, previousFrame.height);
+      previousCtx.drawImage(canvas, 0, 0);
+      completed = Math.min(expectedTimelineDuration, completed + clipDuration);
+      if (deadlineReached || shouldStopRender(completed, expectedTimelineDuration)) break;
     }
-    const item = state.timeline[itemIndex];
-    const media = state.media.find((m) => m.id === item.sourceId);
+
+    for (const sourceVideo of videos) sourceVideo.pause();
+    activeVideo = null;
+    if (renderDeadlineTimer !== null) clearTimeout(renderDeadlineTimer);
+    renderDeadlineTimer = null;
+    const stopRequestedAt = activeRecordingSeconds(recordingStartedAt);
+    recorder.requestData();
+    stopController.request(stopRequestedAt);
+    await stopped;
+    const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
+    const observedMediaDuration = await measureWebMDuration(blob);
+    if (!durationWithinTolerance(observedMediaDuration, expectedTimelineDuration)) {
+      throw new Error(`Export duration ${observedMediaDuration.toFixed(2)}s did not match the ${expectedTimelineDuration.toFixed(2)}s EDL. Recorder stop requested at ${stopController.requestedAt.toFixed(2)}s and stopped at ${recorderStoppedAt.toFixed(2)}s. Segments: ${segmentTimings.map((value) => value.toFixed(2)).join(', ')}s.`);
+    }
+    return {
+      blob,
+      diagnostics: {
+        expectedTimelineDuration,
+        observedMediaDuration,
+        actualRenderingElapsed: completed,
+        recorderStopRequestedAt: stopController.requestedAt,
+        recorderStoppedAt,
+      },
+    };
+  } catch (error) {
+    throw error;
+  } finally {
+    if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
+    animationFrameId = null;
+    if (renderDeadlineTimer !== null) clearTimeout(renderDeadlineTimer);
+    renderDeadlineTimer = null;
+    abortActiveSegment = null;
+    activeVideo?.pause();
+    for (const sourceVideo of videos) sourceVideo.pause();
+    if (recorderStarted && recorder.state !== 'inactive') {
+      stopController.request(activeRecordingSeconds(recordingStartedAt));
+      await stopped.catch(() => {});
+    }
+    for (const track of canvasStream.getTracks()) track.stop();
+    for (const sourceVideo of videos) {
+      sourceVideo.removeAttribute('src');
+      sourceVideo.load();
+    }
+    await audioGraph?.context.close().catch(() => {});
+  }
+}
+
+async function prepareRenderVideos(timeline, sources) {
+  return Promise.all(timeline.map(async (item) => {
+    const media = sources[item.sourceId];
     if (!media) throw new Error(`Render stopped: source clip ${item.sourceId} is missing.`);
-    video.pause();
+    const video = document.createElement('video');
+    video.preload = 'auto';
+    video.playsInline = true;
+    video.muted = false;
+    video.volume = 1;
     video.src = media.url;
     await once(video, 'loadedmetadata');
     video.currentTime = item.start;
     await once(video, 'seeked');
-    await video.play();
+    return video;
+  }));
+}
 
-    await new Promise((resolve) => {
-      const draw = () => {
-        if (state.renderCancelled) {
-          video.pause();
-          return resolve();
-        }
-        const segElapsed = Math.max(0, video.currentTime - item.start);
-        drawVideoContain(ctx, video, canvas.width, canvas.height);
-        if (itemIndex > 0 && item.transition === 'fade' && segElapsed < 0.45) {
-          ctx.save();
-          ctx.globalAlpha = transitionOpacity('fade', segElapsed);
-          ctx.drawImage(previousFrame, 0, 0, canvas.width, canvas.height);
-          ctx.restore();
-        } else if (item.transition === 'dip' && segElapsed < 0.3) {
-          ctx.fillStyle = `rgba(0,0,0,${transitionOpacity('dip', segElapsed)})`;
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-        }
-        if (item.textOverlay) drawTextOverlay(ctx, item.textOverlay, canvas.width, canvas.height);
-        onProgress(Math.min(0.99, (completed + segElapsed) / Math.max(.01, total)));
-        if (video.currentTime >= item.end || video.ended) {
-          video.pause();
-          return resolve();
-        }
-        requestAnimationFrame(draw);
-      };
-      requestAnimationFrame(draw);
-    });
-    previousCtx.clearRect(0, 0, previousFrame.width, previousFrame.height);
-    previousCtx.drawImage(canvas, 0, 0);
-    completed += item.end - item.start;
-  }
+async function createRenderAudioMix(videos) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  const context = new AudioCtx();
+  const destination = context.createMediaStreamDestination();
+  for (const video of videos) context.createMediaElementSource(video).connect(destination);
+  await context.resume();
+  return { context, destination };
+}
 
-  if (state.renderCancelled) {
-    throw new Error('Render cancelled. No partial file was downloaded.');
-  }
+function activeRecordingSeconds(startedAt) {
+  return Math.max(0, (performance.now() - startedAt) / 1000);
+}
 
-  ctx.fillStyle = '#05060a';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  await sleep(160);
-  recorder.stop();
-  await stopped;
-  return new Blob(chunks, { type: mimeType || 'video/webm' });
-  } catch (error) {
-    video.pause();
-    if (recorder.state !== 'inactive') recorder.stop();
-    await stopped.catch(() => {});
-    throw error;
+async function measureWebMDuration(blob) {
+  const url = URL.createObjectURL(blob);
+  const video = document.createElement('video');
+  video.preload = 'metadata';
+  video.src = url;
+  try {
+    await once(video, 'loadedmetadata');
+    if (Number.isFinite(video.duration)) return video.duration;
+    const durationPromise = waitForFiniteMediaDuration(video, 2000);
+    video.currentTime = 1e10;
+    const measured = await durationPromise;
+    if (Number.isFinite(measured)) return measured;
+    throw new Error('Generated WebM did not expose a finite duration.');
+  } finally {
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(url);
   }
+}
+
+function waitForFiniteMediaDuration(video, timeoutMs) {
+  return new Promise((resolve) => {
+    const finish = () => {
+      if (!Number.isFinite(video.duration)) return;
+      cleanup();
+      resolve(video.duration);
+    };
+    const timeout = setTimeout(() => { cleanup(); resolve(Number.NaN); }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timeout);
+      video.removeEventListener('durationchange', finish);
+      video.removeEventListener('timeupdate', finish);
+    };
+    video.addEventListener('durationchange', finish);
+    video.addEventListener('timeupdate', finish);
+  });
 }
 
 function setRenderProgress(value) {
