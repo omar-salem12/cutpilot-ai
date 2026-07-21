@@ -1,16 +1,22 @@
-import { applyLocalCommand, normalizeTimeline, projectDuration } from './lib/editor.js';
+import { applyLocalCommand } from './lib/editor.js';
+import { applyOperations, createOperation, timelineDuration, validateTimeline } from './lib/edl-engine.js';
+import { EdlHistory } from './lib/history.js';
+import { drawTextOverlay, drawVideoContain, transitionOpacity } from './lib/render-utils.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
   fileInput: $('fileInput'), loadDemoBtn: $('loadDemoBtn'), exportBtn: $('exportBtn'), modeBadge: $('modeBadge'),
   mediaCount: $('mediaCount'), mediaLibrary: $('mediaLibrary'), mediaSearch: $('mediaSearch'), searchBtn: $('searchBtn'),
   projectTitle: $('projectTitle'), previewVideo: $('previewVideo'), previewPlaceholder: $('previewPlaceholder'), textOverlay: $('textOverlay'),
-  playBtn: $('playBtn'), stopBtn: $('stopBtn'), timeReadout: $('timeReadout'), videoTrack: $('videoTrack'), textTrack: $('textTrack'),
+  playBtn: $('playBtn'), stopBtn: $('stopBtn'), undoBtn: $('undoBtn'), redoBtn: $('redoBtn'), timeReadout: $('timeReadout'), videoTrack: $('videoTrack'), textTrack: $('textTrack'),
   ruler: $('ruler'), clipCount: $('clipCount'), durationLabel: $('durationLabel'), inspector: $('inspector'),
   masterPrompt: $('masterPrompt'), generateBtn: $('generateBtn'), aiSummary: $('aiSummary'), chatLog: $('chatLog'), chatInput: $('chatInput'), chatSend: $('chatSend'),
+  directorVideoType: $('directorVideoType'), directorStyle: $('directorStyle'), directorDuration: $('directorDuration'), buildDirectorBtn: $('buildDirectorBtn'), directorPlan: $('directorPlan'),
   renderModal: $('renderModal'), renderTitle: $('renderTitle'), renderMessage: $('renderMessage'), renderProgress: $('renderProgress'), renderPercent: $('renderPercent'), closeModal: $('closeModal'),
-  renderCanvas: $('renderCanvas'), renderVideo: $('renderVideo'), toast: $('toast'),
+  decisionsList: $('decisionsList'), renderCanvas: $('renderCanvas'), renderVideo: $('renderVideo'), cancelRender: $('cancelRender'), toast: $('toast'),
 };
+
+const history = new EdlHistory();
 
 const state = {
   mode: 'demo',
@@ -20,6 +26,8 @@ const state = {
   searchResults: new Map(),
   previewCancelled: false,
   rendering: false,
+  renderCancelled: false,
+  directorPlan: null,
 };
 
 const demoFiles = [
@@ -79,14 +87,20 @@ function bindEvents() {
   });
   els.loadDemoBtn.addEventListener('click', loadDemo);
   els.generateBtn.addEventListener('click', generateFirstCut);
+  els.buildDirectorBtn.addEventListener('click', buildDirectorPlan);
+  [els.directorVideoType, els.directorStyle, els.directorDuration].forEach((control) => control.addEventListener('change', clearDirectorPlan));
   els.playBtn.addEventListener('click', playTimeline);
   els.stopBtn.addEventListener('click', stopPreview);
+  els.undoBtn.addEventListener('click', undoEdit);
+  els.redoBtn.addEventListener('click', redoEdit);
   els.exportBtn.addEventListener('click', renderExport);
   els.searchBtn.addEventListener('click', searchMedia);
   els.mediaSearch.addEventListener('keydown', (e) => { if (e.key === 'Enter') searchMedia(); });
   els.chatSend.addEventListener('click', sendChatEdit);
   els.chatInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChatEdit(); });
   els.closeModal.addEventListener('click', () => els.renderModal.classList.add('hidden'));
+  els.cancelRender.addEventListener('click', () => { state.renderCancelled = true; els.renderMessage.textContent = 'Cancelling render…'; });
+  window.addEventListener('beforeunload', () => state.media.forEach((media) => URL.revokeObjectURL(media.url)));
 }
 
 async function loadDemo() {
@@ -123,7 +137,14 @@ async function addFiles(files) {
 
 async function addFile(file, preferredId = null) {
   const url = URL.createObjectURL(file);
-  const duration = await getVideoDuration(url);
+  let duration;
+  try {
+    duration = await getVideoDuration(url);
+    if (!Number.isFinite(duration) || duration <= 0.05) throw new Error(`“${file.name}” has no usable video duration.`);
+  } catch (error) {
+    URL.revokeObjectURL(url);
+    throw new Error(`Could not add “${file.name}”: unsupported codec, broken file, or unreadable metadata. ${error.message}`);
+  }
   const thumb = await captureFrame(url, Math.min(Math.max(duration * 0.3, 0.05), Math.max(0.05, duration - 0.05))).catch(() => '');
   const media = {
     id: preferredId || uid('media'),
@@ -136,6 +157,7 @@ async function addFile(file, preferredId = null) {
     analyzing: false,
   };
   state.media.push(media);
+  clearDirectorPlan();
   renderMedia();
   await analyzeClip(media);
 }
@@ -145,8 +167,9 @@ function getVideoDuration(url) {
     const video = document.createElement('video');
     video.preload = 'metadata';
     video.src = url;
-    video.onloadedmetadata = () => resolve(Number.isFinite(video.duration) ? video.duration : 0);
-    video.onerror = () => reject(new Error('Unable to read video metadata.'));
+    const timer = setTimeout(() => reject(new Error('Timed out while reading video metadata.')), 12000);
+    video.onloadedmetadata = () => { clearTimeout(timer); resolve(Number.isFinite(video.duration) ? video.duration : 0); };
+    video.onerror = () => { clearTimeout(timer); reject(new Error('Unable to read video metadata.')); };
   });
 }
 
@@ -191,6 +214,7 @@ async function analyzeClip(media) {
   } finally {
     media.analyzing = false;
     renderMedia();
+    renderDecisions();
   }
 }
 
@@ -212,6 +236,7 @@ async function generateFirstCut() {
     els.generateBtn.textContent = '✦ Building edit decision list…';
     const result = await api('/api/generate-plan', {
       prompt: els.masterPrompt.value,
+      directorPlan: state.directorPlan,
       media: state.media.map((m) => ({ id: m.id, name: m.name, duration: m.duration, analysis: m.analysis })),
     });
     applyPlan(result.plan);
@@ -219,7 +244,7 @@ async function generateFirstCut() {
       <div class="summary-title">${escapeHtml(result.plan.title)}</div>
       <p><strong>${result.mode === 'ai' ? 'GPT-5.6 direction:' : 'Demo direction:'}</strong> ${escapeHtml(result.plan.rationale)}</p>
       <p style="margin-top:7px">${escapeHtml(result.plan.finalCaption)}</p>`;
-    addChat('ai', `Built “${result.plan.title}” — ${state.timeline.length} clips, ${projectDuration(state.timeline).toFixed(1)}s. The timeline is fully editable.`);
+    addChat('ai', `Built “${result.plan.title}” — ${state.timeline.length} clips, ${timelineDuration(state.timeline).toFixed(1)}s. The timeline is fully editable.`);
     toast('First cut generated. Press play.');
   } catch (error) {
     toast(error.message, true);
@@ -229,9 +254,60 @@ async function generateFirstCut() {
   }
 }
 
+async function buildDirectorPlan() {
+  if (!state.media.length) return toast('Add clips or load the demo footage first.', true);
+  els.buildDirectorBtn.disabled = true;
+  els.buildDirectorBtn.textContent = 'Building structure…';
+  try {
+    await ensureAnalyses();
+    const result = await api('/api/director-plan', {
+      videoType: els.directorVideoType.value,
+      style: els.directorStyle.value,
+      targetDuration: Number(els.directorDuration.value),
+      media: state.media.map((media) => ({ id: media.id, name: media.name, duration: media.duration, analysis: media.analysis })),
+    });
+    state.directorPlan = result.directorPlan;
+    renderDirectorPlan(result.mode);
+    toast(`${result.mode === 'ai' ? 'GPT-5.6' : 'Demo Mode'} Director Plan ready. Generate the first cut when approved.`);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    els.buildDirectorBtn.disabled = false;
+    els.buildDirectorBtn.textContent = 'Build Director Plan';
+  }
+}
+
+function clearDirectorPlan() {
+  state.directorPlan = null;
+  els.directorPlan.classList.add('hidden');
+  els.directorPlan.innerHTML = '';
+}
+
+function renderDirectorPlan(mode) {
+  const plan = state.directorPlan;
+  if (!plan) return clearDirectorPlan();
+  const byId = mediaById();
+  els.directorPlan.classList.remove('hidden');
+  els.directorPlan.innerHTML = `
+    <div class="director-plan-header"><strong>${escapeHtml(plan.title)}</strong><p>${escapeHtml(plan.summary)}</p></div>
+    ${plan.sections.map((sectionItem) => {
+      const media = byId[sectionItem.sourceId];
+      return `<div class="director-section"><div class="director-section-name">${escapeHtml(sectionItem.name)}</div><div>
+        <strong>${escapeHtml(media?.name || sectionItem.sourceId)}</strong>
+        <span>${sectionItem.start.toFixed(1)}s → ${sectionItem.end.toFixed(1)}s</span>
+        <p>${escapeHtml(sectionItem.reason)}</p></div></div>`;
+    }).join('')}
+    <div class="director-skipped"><strong>SKIPPED FOOTAGE · ${mode === 'ai' ? 'GPT-5.6' : 'DEMO FALLBACK'}</strong><br>${plan.skipped.length ? plan.skipped.map((item) => `${escapeHtml(byId[item.sourceId]?.name || item.sourceId)} — ${escapeHtml(item.reason)}`).join('<br>') : 'No footage explicitly skipped.'}</div>`;
+}
+
 function applyPlan(plan) {
   const byId = Object.fromEntries(state.media.map((m) => [m.id, m]));
-  state.timeline = normalizeTimeline((plan.clips || []).map((c) => ({ ...c, id: uid('tl') })), byId);
+  const operations = (plan.clips || []).map((clip, index) => createOperation('add_clip', {
+    index,
+    clip: { ...clip, id: uid('tl') },
+  }));
+  state.timeline = applyOperations([], operations, byId);
+  history.reset(state.timeline);
   state.selectedTimelineId = state.timeline[0]?.id || null;
   els.projectTitle.textContent = plan.title || 'AI Cut';
   renderAll();
@@ -251,6 +327,9 @@ function renderAll() {
   renderMedia();
   renderTimeline();
   renderInspector();
+  renderDecisions();
+  els.undoBtn.disabled = !history.canUndo;
+  els.redoBtn.disabled = !history.canRedo;
 }
 
 function renderMedia() {
@@ -276,7 +355,7 @@ function renderMedia() {
 }
 
 function renderTimeline() {
-  const total = projectDuration(state.timeline);
+  const total = timelineDuration(state.timeline);
   els.clipCount.textContent = `${state.timeline.length} clip${state.timeline.length === 1 ? '' : 's'}`;
   els.durationLabel.textContent = `${total.toFixed(1)}s`;
   els.timeReadout.textContent = `00:00 / ${fmtTime(total)}`;
@@ -319,9 +398,7 @@ function renderTimeline() {
       const from = Number(e.dataTransfer.getData('text/plain'));
       const to = Number(node.dataset.index);
       if (!Number.isInteger(from) || from === to) return;
-      const [moved] = state.timeline.splice(from, 1);
-      state.timeline.splice(to, 0, moved);
-      renderAll(); saveProjectSnapshot();
+      executeEdit(createOperation('move_clip', { clipId: state.timeline[from].id, index: to }), 'Move clip');
     });
   });
 
@@ -350,19 +427,71 @@ function renderInspector() {
   const update = () => {
     const start = Number($('trimStart').value);
     const end = Number($('trimEnd').value);
-    item.start = Math.max(0, Math.min(start, (media?.duration || end) - .05));
-    item.end = Math.max(item.start + .05, Math.min(end, media?.duration || end));
-    item.transition = $('transitionSelect').value;
-    item.textOverlay = $('overlayInput').value;
-    renderTimeline(); saveProjectSnapshot();
+    const operations = [];
+    if (start !== item.start || end !== item.end) operations.push(createOperation('trim_clip', { clipId: item.id, start, end }));
+    if ($('transitionSelect').value !== item.transition) operations.push(createOperation('set_transition', { clipId: item.id, transition: $('transitionSelect').value }));
+    if ($('overlayInput').value !== item.textOverlay) operations.push(createOperation('set_text', { clipId: item.id, text: $('overlayInput').value }));
+    if (operations.length) executeEdit(operations, 'Inspector edit');
   };
   ['trimStart','trimEnd','transitionSelect','overlayInput'].forEach((id) => $(id).addEventListener('change', update));
-  $('overlayInput').addEventListener('input', () => { item.textOverlay = $('overlayInput').value; renderTimeline(); saveProjectSnapshot(); });
   $('deleteClip').addEventListener('click', () => {
-    state.timeline = state.timeline.filter((t) => t.id !== item.id);
-    state.selectedTimelineId = state.timeline[0]?.id || null;
-    renderAll(); saveProjectSnapshot();
+    executeEdit(createOperation('remove_clip', { clipId: item.id }), 'Delete clip');
   });
+}
+
+function mediaById() {
+  return Object.fromEntries(state.media.map((media) => [media.id, media]));
+}
+
+function executeEdit(operations, label, chatMessage = '') {
+  try {
+    state.timeline = history.execute(operations, mediaById(), label);
+    if (!state.timeline.some((clip) => clip.id === state.selectedTimelineId)) state.selectedTimelineId = state.timeline[0]?.id || null;
+    if (chatMessage) addChat('ai', chatMessage);
+    renderAll();
+    saveProjectSnapshot();
+    return true;
+  } catch (error) {
+    toast(error.message, true);
+    return false;
+  }
+}
+
+function undoEdit() {
+  const timeline = history.undo();
+  if (!timeline) return;
+  state.timeline = timeline;
+  state.selectedTimelineId = state.timeline[0]?.id || null;
+  renderAll(); saveProjectSnapshot(); addChat('ai', 'Undid the last edit.');
+}
+
+function redoEdit() {
+  const timeline = history.redo();
+  if (!timeline) return;
+  state.timeline = timeline;
+  state.selectedTimelineId = state.timeline[0]?.id || null;
+  renderAll(); saveProjectSnapshot(); addChat('ai', 'Redid the last edit.');
+}
+
+function renderDecisions() {
+  if (!state.media.length) {
+    els.decisionsList.innerHTML = '<div class="decision-empty">Analyze footage to see why clips are selected or skipped.</div>';
+    return;
+  }
+  const selected = new Set(state.timeline.map((clip) => clip.sourceId));
+  els.decisionsList.innerHTML = state.media.map((media) => {
+    const analysis = media.analysis;
+    const isSelected = selected.has(media.id);
+    const status = isSelected ? 'SELECTED ✓' : analysis?.avoid ? 'SKIPPED ✕' : 'AVAILABLE';
+    const confidence = analysis?.confidence == null ? '' : `<span>${Math.round(analysis.confidence * 100)}% confidence</span>`;
+    return `<article class="decision-card ${isSelected ? 'selected' : analysis?.avoid ? 'skipped' : ''}">
+      ${media.thumb ? `<img src="${media.thumb}" alt="">` : '<div class="decision-thumb"></div>'}
+      <div><div class="decision-status">${status}</div><strong>${escapeHtml(analysis?.summary || (media.analyzing ? 'Analyzing…' : media.name))}</strong>
+      <div class="decision-facts">Quality: ${escapeHtml(analysis?.quality || 'pending')} · Energy: ${escapeHtml(analysis?.energy || 'pending')}</div>
+      <p>${escapeHtml(analysis?.reason || 'Analysis pending.')}</p>
+      <small>${escapeHtml(analysis?.recommendedUse || '')}</small>${confidence}</div>
+    </article>`;
+  }).join('');
 }
 
 async function searchMedia() {
@@ -390,10 +519,7 @@ async function sendChatEdit() {
 
   const local = applyLocalCommand(state.timeline, command);
   if (state.mode !== 'ai' && local) {
-    state.timeline = local.timeline;
-    state.selectedTimelineId = state.timeline[0]?.id || null;
-    addChat('ai', local.message);
-    renderAll(); saveProjectSnapshot();
+    executeEdit(local.operations, 'AI edit', `${local.message} Applied: ${describeOperations(local.operations)}`);
     return;
   }
 
@@ -405,17 +531,18 @@ async function sendChatEdit() {
     });
     if (result.fallback) {
       if (local) {
-        state.timeline = local.timeline;
-        addChat('ai', local.message);
-        renderAll(); saveProjectSnapshot();
+        executeEdit(local.operations, 'AI edit', `${local.message} Applied: ${describeOperations(local.operations)}`);
       } else {
         addChat('ai', 'That edit needs live GPT-5.6. Set OPENAI_API_KEY, or try a demo command like “remove the second clip”.');
       }
       return;
     }
-    applyPlan(result.plan);
-    addChat('ai', `Done. ${result.plan.rationale || 'Timeline updated.'}`);
+    executeEdit(result.operations, 'AI edit', `${result.summary || 'Edit applied.'} Applied: ${describeOperations(result.operations)}`);
   } catch (error) { addChat('ai', `Could not apply edit: ${error.message}`); }
+}
+
+function describeOperations(operations) {
+  return operations.map((operation) => `${operation.type} (${operation.operationId})`).join(', ');
 }
 
 function addChat(type, message) {
@@ -430,7 +557,7 @@ async function playTimeline() {
   if (!state.timeline.length) return toast('Generate a timeline first.', true);
   state.previewCancelled = false;
   els.previewPlaceholder.classList.add('hidden');
-  const total = projectDuration(state.timeline);
+  const total = timelineDuration(state.timeline);
   let elapsed = 0;
   try {
     for (let index = 0; index < state.timeline.length; index += 1) {
@@ -484,7 +611,7 @@ function stopPreview() {
   state.previewCancelled = true;
   els.previewVideo.pause();
   els.textOverlay.textContent = '';
-  els.timeReadout.textContent = `00:00 / ${fmtTime(projectDuration(state.timeline))}`;
+  els.timeReadout.textContent = `00:00 / ${fmtTime(timelineDuration(state.timeline))}`;
 }
 
 async function renderExport() {
@@ -494,8 +621,10 @@ async function renderExport() {
     return toast('Browser-native rendering requires a Chromium-compatible browser.', true);
   }
   state.rendering = true;
+  state.renderCancelled = false;
   els.renderModal.classList.remove('hidden');
   els.closeModal.classList.add('hidden');
+  els.cancelRender.classList.remove('hidden');
   els.renderTitle.textContent = 'Rendering your cut';
   els.renderMessage.textContent = 'CutPilot is replaying the EDL into a real browser-native WebM render.';
   setRenderProgress(0);
@@ -509,15 +638,19 @@ async function renderExport() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
     els.renderTitle.textContent = 'Render complete';
-    els.renderMessage.textContent = 'Your finished cut was exported locally. No footage was uploaded for rendering.';
+    const sizeMb = (blob.size / (1024 * 1024)).toFixed(2);
+    els.renderMessage.textContent = `Your ${sizeMb} MB WebM was exported locally with timeline transitions. No footage was uploaded for rendering.`;
     els.closeModal.classList.remove('hidden');
+    els.cancelRender.classList.add('hidden');
     setRenderProgress(1);
   } catch (error) {
-    console.error(error);
-    els.renderTitle.textContent = 'Render failed';
+    const cancelled = error.message.startsWith('Render cancelled');
+    if (!cancelled) console.error(error);
+    els.renderTitle.textContent = cancelled ? 'Render cancelled' : 'Render failed';
     els.renderMessage.textContent = error.message;
     els.closeModal.classList.remove('hidden');
-    toast(error.message, true);
+    els.cancelRender.classList.add('hidden');
+    toast(error.message, !cancelled);
   } finally {
     state.rendering = false;
   }
@@ -558,11 +691,21 @@ async function renderTimelineToWebM(onProgress) {
   });
   recorder.start(500);
 
-  const total = projectDuration(state.timeline);
+  try {
+  validateTimeline(state.timeline, mediaById());
+  const total = timelineDuration(state.timeline);
   let completed = 0;
-  for (const item of state.timeline) {
+  const previousFrame = document.createElement('canvas');
+  previousFrame.width = canvas.width;
+  previousFrame.height = canvas.height;
+  const previousCtx = previousFrame.getContext('2d');
+  for (let itemIndex = 0; itemIndex < state.timeline.length; itemIndex += 1) {
+    if (state.renderCancelled) {
+      throw new Error('Render cancelled. No partial file was downloaded.');
+    }
+    const item = state.timeline[itemIndex];
     const media = state.media.find((m) => m.id === item.sourceId);
-    if (!media) continue;
+    if (!media) throw new Error(`Render stopped: source clip ${item.sourceId} is missing.`);
     video.pause();
     video.src = media.url;
     await once(video, 'loadedmetadata');
@@ -572,9 +715,22 @@ async function renderTimelineToWebM(onProgress) {
 
     await new Promise((resolve) => {
       const draw = () => {
+        if (state.renderCancelled) {
+          video.pause();
+          return resolve();
+        }
         const segElapsed = Math.max(0, video.currentTime - item.start);
-        drawVideoCover(ctx, video, canvas.width, canvas.height);
-        if (item.textOverlay) drawOverlay(ctx, item.textOverlay, canvas.width, canvas.height);
+        drawVideoContain(ctx, video, canvas.width, canvas.height);
+        if (itemIndex > 0 && item.transition === 'fade' && segElapsed < 0.45) {
+          ctx.save();
+          ctx.globalAlpha = transitionOpacity('fade', segElapsed);
+          ctx.drawImage(previousFrame, 0, 0, canvas.width, canvas.height);
+          ctx.restore();
+        } else if (item.transition === 'dip' && segElapsed < 0.3) {
+          ctx.fillStyle = `rgba(0,0,0,${transitionOpacity('dip', segElapsed)})`;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+        if (item.textOverlay) drawTextOverlay(ctx, item.textOverlay, canvas.width, canvas.height);
         onProgress(Math.min(0.99, (completed + segElapsed) / Math.max(.01, total)));
         if (video.currentTime >= item.end || video.ended) {
           video.pause();
@@ -584,7 +740,13 @@ async function renderTimelineToWebM(onProgress) {
       };
       requestAnimationFrame(draw);
     });
+    previousCtx.clearRect(0, 0, previousFrame.width, previousFrame.height);
+    previousCtx.drawImage(canvas, 0, 0);
     completed += item.end - item.start;
+  }
+
+  if (state.renderCancelled) {
+    throw new Error('Render cancelled. No partial file was downloaded.');
   }
 
   ctx.fillStyle = '#05060a';
@@ -593,38 +755,12 @@ async function renderTimelineToWebM(onProgress) {
   recorder.stop();
   await stopped;
   return new Blob(chunks, { type: mimeType || 'video/webm' });
-}
-
-function drawVideoCover(ctx, video, width, height) {
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, width, height);
-  const vw = video.videoWidth || width, vh = video.videoHeight || height;
-  const scale = Math.min(width / vw, height / vh);
-  const dw = vw * scale, dh = vh * scale;
-  ctx.drawImage(video, (width - dw) / 2, (height - dh) / 2, dw, dh);
-}
-
-function drawOverlay(ctx, text, width, height) {
-  ctx.save();
-  ctx.font = '900 52px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.shadowColor = 'rgba(0,0,0,.8)';
-  ctx.shadowBlur = 18;
-  ctx.fillStyle = '#fff';
-  wrapCanvasText(ctx, text, width / 2, height * .82, width * .84, 60);
-  ctx.restore();
-}
-
-function wrapCanvasText(ctx, text, x, y, maxWidth, lineHeight) {
-  const words = text.split(/\s+/); const lines = []; let line = '';
-  for (const word of words) {
-    const test = line ? `${line} ${word}` : word;
-    if (ctx.measureText(test).width > maxWidth && line) { lines.push(line); line = word; } else line = test;
+  } catch (error) {
+    video.pause();
+    if (recorder.state !== 'inactive') recorder.stop();
+    await stopped.catch(() => {});
+    throw error;
   }
-  if (line) lines.push(line);
-  const start = y - ((lines.length - 1) * lineHeight) / 2;
-  lines.forEach((l, i) => ctx.fillText(l, x, start + i * lineHeight));
 }
 
 function setRenderProgress(value) {
@@ -635,9 +771,10 @@ function setRenderProgress(value) {
 
 function once(target, event) {
   return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); reject(new Error(`Timed out while waiting for media ${event}.`)); }, 15000);
     const ok = () => { cleanup(); resolve(); };
     const fail = () => { cleanup(); reject(new Error(`Media error while waiting for ${event}`)); };
-    const cleanup = () => { target.removeEventListener(event, ok); target.removeEventListener('error', fail); };
+    const cleanup = () => { clearTimeout(timer); target.removeEventListener(event, ok); target.removeEventListener('error', fail); };
     target.addEventListener(event, ok, { once: true });
     target.addEventListener('error', fail, { once: true });
   });

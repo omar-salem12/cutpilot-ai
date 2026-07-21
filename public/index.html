@@ -56,6 +56,8 @@
               <span id="projectTitle">Untitled cut</span>
             </div>
             <div class="stage-actions">
+              <button id="undoBtn" class="icon-btn history-btn" title="Undo" disabled>↶</button>
+              <button id="redoBtn" class="icon-btn history-btn" title="Redo" disabled>↷</button>
               <button id="playBtn" class="icon-btn">▶</button>
               <button id="stopBtn" class="icon-btn">■</button>
               <span id="timeReadout" class="timecode">00:00 / 00:00</span>
@@ -109,6 +111,17 @@
           <div class="spark">✦</div>
         </div>
 
+        <section class="director-mode">
+          <div class="director-title"><span>DIRECTOR MODE</span><small>Intent → structure → cut</small></div>
+          <div class="director-controls">
+            <label>Video type<select id="directorVideoType"><option>Product Launch</option><option>Social Reel</option><option>Founder Story</option><option>Tutorial</option></select></label>
+            <label>Style<select id="directorStyle"><option>Punchy</option><option>Cinematic</option><option>Minimal</option><option>Energetic</option></select></label>
+            <label>Duration<select id="directorDuration"><option value="15">15 seconds</option><option value="30">30 seconds</option><option value="60">60 seconds</option></select></label>
+          </div>
+          <button id="buildDirectorBtn" class="btn secondary wide">Build Director Plan</button>
+          <div id="directorPlan" class="director-plan hidden"></div>
+        </section>
+
         <div class="prompt-card">
           <textarea id="masterPrompt" rows="6">Create a punchy 10-second launch video. Remove the bad take, open with the strongest product shot, keep the pacing fast, add “Meet Aurora” at the start and end with “Hydrate smarter”.</textarea>
           <div class="prompt-actions">
@@ -120,6 +133,13 @@
           <div class="summary-title">Creative brief</div>
           <p>CutPilot turns visual analysis into an executable edit decision list — not just advice.</p>
         </div>
+
+        <section class="decisions-panel">
+          <div class="chat-title">AI Decisions</div>
+          <div id="decisionsList" class="decisions-list">
+            <div class="decision-empty">Analyze footage to see why clips are selected or skipped.</div>
+          </div>
+        </section>
 
         <div class="chat-section">
           <div class="chat-title">Chat-to-edit</div>
@@ -148,6 +168,7 @@
       <p id="renderMessage">CutPilot is replaying the edit into a browser-native video render.</p>
       <div class="progress-track"><div id="renderProgress" class="progress-bar"></div></div>
       <div id="renderPercent" class="render-percent">0%</div>
+      <button id="cancelRender" class="btn ghost">Cancel render</button>
       <button id="closeModal" class="btn ghost hidden">Close</button>
     </div>
   </div>

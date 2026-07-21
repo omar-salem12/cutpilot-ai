@@ -22,5 +22,12 @@ test('maps global playhead into correct source time', () => {
 
 test('handles conversational remove command locally', () => {
   const result = applyLocalCommand([{ id: 1 }, { id: 2 }, { id: 3 }], 'remove the second clip');
-  assert.deepEqual(result.timeline.map(x => x.id), [1, 3]);
+  assert.equal(result.operations[0].type, 'remove_clip');
+  assert.equal(result.operations[0].clipId, 2);
+});
+
+test('handles a spelled-out conversational trim command', () => {
+  const result = applyLocalCommand([{ id: 'a', start: 0, end: 3 }], 'Make the first clip one second shorter.');
+  assert.equal(result.operations[0].type, 'trim_clip');
+  assert.equal(result.operations[0].trimEndSeconds, 1);
 });

@@ -21,7 +21,7 @@ export function normalizeTimeline(timeline, mediaById) {
 }
 
 export function projectDuration(timeline) {
-  return timeline.reduce((sum, item) => sum + Math.max(0, item.end - item.start), 0);
+  return timelineDuration(timeline);
 }
 
 export function findTimelinePosition(timeline, playheadSeconds) {
@@ -42,30 +42,29 @@ export function findTimelinePosition(timeline, playheadSeconds) {
 
 export function applyLocalCommand(timeline, command) {
   const lower = command.trim().toLowerCase();
-  const next = timeline.map((x) => ({ ...x }));
 
   const removeMatch = lower.match(/remove (?:the )?(first|second|third|last) clip/);
   if (removeMatch) {
     const token = removeMatch[1];
-    const index = token === "first" ? 0 : token === "second" ? 1 : token === "third" ? 2 : next.length - 1;
-    if (index >= 0 && index < next.length) next.splice(index, 1);
-    return { timeline: next, message: `Removed the ${token} clip.` };
+    const index = token === "first" ? 0 : token === "second" ? 1 : token === "third" ? 2 : timeline.length - 1;
+    if (!timeline[index]?.id) return null;
+    return { operations: [createOperation('remove_clip', { clipId: timeline[index].id })], message: `Removed the ${token} clip.` };
   }
 
-  const shorter = lower.match(/make (?:the )?(first|second|third|last) clip (\d+(?:\.\d+)?) seconds? shorter/);
+  const shorter = lower.match(/make (?:the )?(first|second|third|last) clip (\d+(?:\.\d+)?|one|two|three) seconds? shorter/);
   if (shorter) {
     const token = shorter[1];
-    const seconds = Number(shorter[2]);
-    const index = token === "first" ? 0 : token === "second" ? 1 : token === "third" ? 2 : next.length - 1;
-    if (next[index]) next[index].end = Math.max(next[index].start + 0.1, next[index].end - seconds);
-    return { timeline: next, message: `Shortened the ${token} clip by ${seconds}s.` };
+    const seconds = ({ one: 1, two: 2, three: 3 })[shorter[2]] || Number(shorter[2]);
+    const index = token === "first" ? 0 : token === "second" ? 1 : token === "third" ? 2 : timeline.length - 1;
+    if (!timeline[index]?.id) return null;
+    return { operations: [createOperation('trim_clip', { clipId: timeline[index].id, trimEndSeconds: seconds })], message: `Shortened the ${token} clip by ${seconds}s.` };
   }
 
   const textMatch = command.match(/add (?:some )?text (?:that says )?["'](.+?)["']/i);
-  if (textMatch && next[0]) {
-    next[0].textOverlay = textMatch[1];
-    return { timeline: next, message: `Added “${textMatch[1]}” to the opening clip.` };
+  if (textMatch && timeline[0]?.id) {
+    return { operations: [createOperation('set_text', { clipId: timeline[0].id, text: textMatch[1] })], message: `Added “${textMatch[1]}” to the opening clip.` };
   }
 
   return null;
 }
+import { createOperation, timelineDuration } from './edl-engine.js';

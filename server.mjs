@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { applyOperations, EdlValidationError } from './public/lib/edl-engine.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(__dirname, 'public');
@@ -100,8 +101,9 @@ const clipAnalysisSchema = {
     recommendedUse: { type: 'string' },
     avoid: { type: 'boolean' },
     reason: { type: 'string' },
+    confidence: { type: 'number', minimum: 0, maximum: 1 },
   },
-  required: ['summary', 'visualTags', 'energy', 'quality', 'recommendedUse', 'avoid', 'reason'],
+  required: ['summary', 'visualTags', 'energy', 'quality', 'recommendedUse', 'avoid', 'reason', 'confidence'],
   additionalProperties: false,
 };
 
@@ -132,6 +134,43 @@ const editPlanSchema = {
   additionalProperties: false,
 };
 
+const directorPlanSchema = {
+  type: 'object',
+  properties: {
+    title: { type: 'string' },
+    summary: { type: 'string' },
+    videoType: { type: 'string', enum: ['Product Launch', 'Social Reel', 'Founder Story', 'Tutorial'] },
+    style: { type: 'string', enum: ['Punchy', 'Cinematic', 'Minimal', 'Energetic'] },
+    targetDuration: { type: 'number', enum: [15, 30, 60] },
+    sections: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', enum: ['Hook', 'Story', 'Proof / Feature', 'CTA'] },
+          sourceId: { type: 'string' },
+          start: { type: 'number' },
+          end: { type: 'number' },
+          reason: { type: 'string' },
+        },
+        required: ['name', 'sourceId', 'start', 'end', 'reason'],
+        additionalProperties: false,
+      },
+    },
+    skipped: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { sourceId: { type: 'string' }, reason: { type: 'string' } },
+        required: ['sourceId', 'reason'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['title', 'summary', 'videoType', 'style', 'targetDuration', 'sections', 'skipped'],
+  additionalProperties: false,
+};
+
 const mediaSearchSchema = {
   type: 'object',
   properties: {
@@ -153,6 +192,55 @@ const mediaSearchSchema = {
   additionalProperties: false,
 };
 
+const operationSchema = {
+  anyOf: [
+    operationVariant('remove_clip', { clipId: { type: 'string' } }, ['clipId']),
+    operationVariant('trim_clip', {
+      clipId: { type: 'string' },
+      start: { type: ['number', 'null'] },
+      end: { type: ['number', 'null'] },
+      trimEndSeconds: { type: ['number', 'null'] },
+    }, ['clipId', 'start', 'end', 'trimEndSeconds']),
+    operationVariant('move_clip', { clipId: { type: 'string' }, index: { type: 'integer' } }, ['clipId', 'index']),
+    operationVariant('set_transition', {
+      clipId: { type: 'string' },
+      transition: { type: 'string', enum: ['cut', 'fade', 'dip'] },
+    }, ['clipId', 'transition']),
+    operationVariant('set_text', { clipId: { type: 'string' }, text: { type: 'string' } }, ['clipId', 'text']),
+    operationVariant('add_clip', {
+      index: { type: 'integer' },
+      clip: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' }, sourceId: { type: 'string' }, start: { type: 'number' }, end: { type: 'number' },
+          transition: { type: 'string', enum: ['cut', 'fade', 'dip'] }, textOverlay: { type: 'string' },
+        },
+        required: ['id', 'sourceId', 'start', 'end', 'transition', 'textOverlay'],
+        additionalProperties: false,
+      },
+    }, ['index', 'clip']),
+  ],
+};
+
+const editOperationsSchema = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string' },
+    operations: { type: 'array', minItems: 1, maxItems: 12, items: operationSchema },
+  },
+  required: ['summary', 'operations'],
+  additionalProperties: false,
+};
+
+function operationVariant(type, properties, required) {
+  return {
+    type: 'object',
+    properties: { operationId: { type: 'string' }, type: { type: 'string', const: type }, ...properties },
+    required: ['operationId', 'type', ...required],
+    additionalProperties: false,
+  };
+}
+
 function fallbackClipAnalysis(name) {
   const lower = String(name || '').toLowerCase();
   if (lower.includes('bad') || lower.includes('take')) {
@@ -164,6 +252,7 @@ function fallbackClipAnalysis(name) {
       recommendedUse: 'Exclude from the final cut.',
       avoid: true,
       reason: 'The clip is marked as a bad take and would weaken the edit.',
+      confidence: 0.98,
     };
   }
   if (lower.includes('product') || lower.includes('aurora')) {
@@ -175,6 +264,7 @@ function fallbackClipAnalysis(name) {
       recommendedUse: 'Open with this clip or use it as the visual anchor.',
       avoid: false,
       reason: 'Strong product visibility and clear composition.',
+      confidence: 0.93,
     };
   }
   if (lower.includes('feature')) {
@@ -186,6 +276,7 @@ function fallbackClipAnalysis(name) {
       recommendedUse: 'Use in the middle section to demonstrate value.',
       avoid: false,
       reason: 'The visual action communicates product capability.',
+      confidence: 0.9,
     };
   }
   return {
@@ -196,6 +287,7 @@ function fallbackClipAnalysis(name) {
     recommendedUse: 'Use as a short bridge after the opening hook.',
     avoid: false,
     reason: 'Useful narrative context, but should be trimmed tightly.',
+    confidence: 0.78,
   };
 }
 
@@ -218,6 +310,84 @@ function demoPlan(media, prompt = '') {
     targetDuration: clips.reduce((s, c) => s + (c.end - c.start), 0),
     clips,
     finalCaption: 'A punchy launch edit built around product clarity, fast pacing, and a simple CTA.',
+  };
+}
+
+export function demoDirectorPlan(media, settings) {
+  const usable = media.filter((item) => !item.analysis?.avoid);
+  const product = usable.find((item) => /product|aurora/i.test(item.name)) || usable[0];
+  const presenter = usable.find((item) => /presenter|intro/i.test(item.name)) || usable.find((item) => item.id !== product?.id);
+  const feature = usable.find((item) => /feature/i.test(item.name)) || usable.find((item) => item.id !== product?.id && item.id !== presenter?.id);
+  const section = (name, item, start, end, reason) => item ? ({
+    name,
+    sourceId: item.id,
+    start: Math.max(0, Math.min(start, Math.max(0, item.duration - 0.1))),
+    end: Math.max(0.1, Math.min(end, item.duration)),
+    reason,
+  }) : null;
+  const productEnd = Math.min(product?.duration || 0, 3.2);
+  const article = /^[aeiou]/i.test(settings.style) ? 'An' : 'A';
+  const sections = [
+    section('Hook', product, 0.15, productEnd, 'The strongest product composition creates immediate visual clarity.'),
+    section('Story', presenter, 0.15, Math.min(presenter?.duration || 0, 3.5), 'A tightly trimmed human moment establishes context and connection.'),
+    section('Proof / Feature', feature, 0.15, Math.min(feature?.duration || 0, 3.5), 'Visible product action provides concrete proof of the core feature.'),
+    section('CTA', product, Math.max(0, productEnd - 1.3), productEnd, 'Returning to the hero shot creates a clear branded closing beat.'),
+  ].filter((item) => item && item.end > item.start);
+  return {
+    title: `${settings.style} ${settings.videoType} Director Plan`,
+    summary: `${article} ${settings.style.toLowerCase()} ${settings.videoType.toLowerCase()} structured as hook, story, proof, and CTA. Demo Mode uses deterministic analyzed-clip selection.`,
+    videoType: settings.videoType,
+    style: settings.style,
+    targetDuration: settings.targetDuration,
+    sections,
+    skipped: media.filter((item) => item.analysis?.avoid).map((item) => ({
+      sourceId: item.id,
+      reason: item.analysis?.reason || 'The clip was marked unsuitable during analysis.',
+    })),
+  };
+}
+
+export function safeDirectorPlan(plan, media, settings) {
+  const byId = Object.fromEntries(media.map((item) => [item.id, item]));
+  const allowedSections = new Set(['Hook', 'Story', 'Proof / Feature', 'CTA']);
+  const sections = [];
+  for (const raw of plan?.sections || []) {
+    const source = byId[raw.sourceId];
+    if (!source || !allowedSections.has(raw.name) || !Number.isFinite(source.duration) || source.duration <= 0) continue;
+    const start = Math.max(0, Math.min(Number(raw.start) || 0, Math.max(0, source.duration - 0.1)));
+    const end = Math.min(source.duration, Number(raw.end) || source.duration);
+    if (end <= start) continue;
+    sections.push({ name: raw.name, sourceId: raw.sourceId, start, end, reason: String(raw.reason || '') });
+  }
+  if (!sections.length) throw new Error('Director Plan did not contain any valid sections.');
+  const skipped = (plan?.skipped || [])
+    .filter((item) => byId[item.sourceId] && !sections.some((sectionItem) => sectionItem.sourceId === item.sourceId))
+    .map((item) => ({ sourceId: item.sourceId, reason: String(item.reason || '') }));
+  return {
+    title: String(plan.title || 'Director Plan'),
+    summary: String(plan.summary || ''),
+    videoType: settings.videoType,
+    style: settings.style,
+    targetDuration: settings.targetDuration,
+    sections,
+    skipped,
+  };
+}
+
+export function directorPlanToEditPlan(directorPlan) {
+  const clips = directorPlan.sections.map((sectionItem, index) => ({
+    sourceId: sectionItem.sourceId,
+    start: sectionItem.start,
+    end: sectionItem.end,
+    transition: index === 0 ? 'cut' : index === 1 ? 'fade' : 'cut',
+    textOverlay: sectionItem.name === 'Hook' ? 'Meet Aurora' : sectionItem.name === 'CTA' ? 'Hydrate smarter' : '',
+  }));
+  return {
+    title: directorPlan.title.replace('Director Plan', 'Cut'),
+    rationale: directorPlan.summary,
+    targetDuration: clips.reduce((sum, clip) => sum + clip.end - clip.start, 0),
+    clips,
+    finalCaption: `Built from the approved ${directorPlan.videoType} Director Plan.`,
   };
 }
 
@@ -273,11 +443,12 @@ async function handleAnalyzeClip(req, res) {
 }
 
 async function handleGeneratePlan(req, res) {
-  const { prompt = '', media = [] } = await readJson(req);
+  const { prompt = '', media = [], directorPlan = null } = await readJson(req);
   if (!media.length) return json(res, 400, { error: 'Add at least one clip first.' });
 
   if (!OPENAI_API_KEY) {
-    return json(res, 200, { mode: 'demo', plan: safePlan(demoPlan(media, prompt), media) });
+    const demo = directorPlan ? directorPlanToEditPlan(safeDirectorPlan(directorPlan, media, directorPlan)) : demoPlan(media, prompt);
+    return json(res, 200, { mode: 'demo', plan: safePlan(demo, media) });
   }
 
   const catalog = media.map((m) => ({
@@ -288,7 +459,7 @@ async function handleGeneratePlan(req, res) {
   }));
 
   const plan = await callOpenAI({
-    input: `User edit request:\n${prompt}\n\nAvailable media catalog:\n${JSON.stringify(catalog, null, 2)}`,
+    input: `User edit request:\n${prompt}\n\nApproved Director Plan (follow it when supplied):\n${JSON.stringify(directorPlan, null, 2)}\n\nAvailable media catalog:\n${JSON.stringify(catalog, null, 2)}`,
     schemaName: 'video_edit_plan',
     schema: editPlanSchema,
     instructions: [
@@ -301,6 +472,34 @@ async function handleGeneratePlan(req, res) {
   });
 
   return json(res, 200, { mode: 'ai', plan: safePlan(plan, media) });
+}
+
+async function handleDirectorPlan(req, res) {
+  const { videoType, style, targetDuration, media = [] } = await readJson(req);
+  const settings = { videoType, style, targetDuration: Number(targetDuration) };
+  if (!['Product Launch', 'Social Reel', 'Founder Story', 'Tutorial'].includes(settings.videoType)) return json(res, 400, { error: 'Choose a valid video type.' });
+  if (!['Punchy', 'Cinematic', 'Minimal', 'Energetic'].includes(settings.style)) return json(res, 400, { error: 'Choose a valid style.' });
+  if (![15, 30, 60].includes(settings.targetDuration)) return json(res, 400, { error: 'Choose a valid target duration.' });
+  if (!media.length) return json(res, 400, { error: 'Add and analyze footage first.' });
+
+  if (!OPENAI_API_KEY) {
+    return json(res, 200, { mode: 'demo', directorPlan: safeDirectorPlan(demoDirectorPlan(media, settings), media, settings) });
+  }
+
+  const catalog = media.map((item) => ({ id: item.id, name: item.name, duration: item.duration, analysis: item.analysis || null }));
+  const plan = await callOpenAI({
+    input: `Director settings:\n${JSON.stringify(settings, null, 2)}\n\nAnalyzed media catalog:\n${JSON.stringify(catalog, null, 2)}`,
+    schemaName: 'video_director_plan',
+    schema: directorPlanSchema,
+    instructions: [
+      'You are a video director creating an explainable structure before editing.',
+      'Build concise Hook, Story, Proof / Feature, and CTA sections when the available footage supports them.',
+      'Use only supplied source IDs and valid source time ranges.',
+      'Avoid footage marked avoid=true and explain every skipped clip.',
+      'Respect the requested format, style, and target duration without inventing unavailable footage.',
+    ].join(' '),
+  });
+  return json(res, 200, { mode: 'ai', directorPlan: safeDirectorPlan(plan, media, settings) });
 }
 
 async function handleSearchMedia(req, res) {
@@ -338,18 +537,31 @@ async function handleChatEdit(req, res) {
 
   const current = timeline.map((t, i) => ({ index: i, ...t }));
   const catalog = media.map((m) => ({ id: m.id, name: m.name, duration: m.duration, analysis: m.analysis || null }));
-  const plan = await callOpenAI({
+  const result = await callOpenAI({
     input: `Edit command: ${command}\n\nCurrent timeline:\n${JSON.stringify(current, null, 2)}\n\nAvailable media:\n${JSON.stringify(catalog, null, 2)}`,
-    schemaName: 'video_edit_plan',
-    schema: editPlanSchema,
+    schemaName: 'video_edit_operations',
+    schema: editOperationsSchema,
     instructions: [
       'You are editing an existing timeline from a natural-language instruction.',
-      'Return the complete updated timeline, not a prose explanation.',
-      'Preserve clips unless the instruction asks to remove or replace them.',
-      'Use only valid source IDs and valid trim ranges.',
+      'Return only the smallest set of operations needed; never return a replacement timeline.',
+      'Use stable clip IDs from the current timeline and unique operation IDs.',
+      'For shortening a clip, prefer trim_clip with trimEndSeconds and null start/end.',
+      'Use only valid source IDs, clip IDs, indices, and trim ranges.',
     ].join(' '),
   });
-  return json(res, 200, { mode: 'ai', plan: safePlan(plan, media) });
+  const operations = validateChatOperations(result.operations, timeline, media);
+  return json(res, 200, { mode: 'ai', operations, summary: result.summary });
+}
+
+export function validateChatOperations(operations, timeline, media) {
+  const mediaById = Object.fromEntries(media.map((item) => [item.id, item]));
+  try {
+    applyOperations(timeline, operations, mediaById);
+    return operations;
+  } catch (error) {
+    if (error instanceof EdlValidationError) throw new Error(`Invalid AI edit operation: ${error.message}`);
+    throw error;
+  }
 }
 
 async function serveStatic(req, res) {
@@ -377,12 +589,13 @@ async function serveStatic(req, res) {
   }
 }
 
-const server = http.createServer(async (req, res) => {
+export const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && req.url === '/api/health') {
       return json(res, 200, { ok: true, mode: OPENAI_API_KEY ? 'ai' : 'demo', model: MODEL });
     }
     if (req.method === 'POST' && req.url === '/api/analyze-clip') return await handleAnalyzeClip(req, res);
+    if (req.method === 'POST' && req.url === '/api/director-plan') return await handleDirectorPlan(req, res);
     if (req.method === 'POST' && req.url === '/api/generate-plan') return await handleGeneratePlan(req, res);
     if (req.method === 'POST' && req.url === '/api/search-media') return await handleSearchMedia(req, res);
     if (req.method === 'POST' && req.url === '/api/chat-edit') return await handleChatEdit(req, res);
@@ -394,7 +607,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`CutPilot AI running at http://localhost:${PORT}`);
-  console.log(`Mode: ${OPENAI_API_KEY ? `GPT-5.6 (${MODEL})` : 'Demo fallback (set OPENAI_API_KEY for live AI)'}`);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  server.listen(PORT, () => {
+    console.log(`CutPilot AI running at http://localhost:${PORT}`);
+    console.log(`Mode: ${OPENAI_API_KEY ? `GPT-5.6 (${MODEL})` : 'Demo fallback (set OPENAI_API_KEY for live AI)'}`);
+  });
+}
