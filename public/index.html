@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#07090f" />
+  <title>CutPilot AI — Talk to your footage</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-row">
+        <div class="brand-mark">CP</div>
+        <div>
+          <div class="brand">CutPilot <span>AI</span></div>
+          <div class="tagline">Talk to your footage. Ship the cut.</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <div id="modeBadge" class="mode-badge">Checking AI…</div>
+        <button id="loadDemoBtn" class="btn ghost">Load demo footage</button>
+        <label class="btn secondary file-btn">
+          Add clips
+          <input id="fileInput" type="file" accept="video/*" multiple />
+        </label>
+        <button id="exportBtn" class="btn primary">Export video</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="panel media-panel">
+        <div class="panel-heading">
+          <div>
+            <div class="eyebrow">MEDIA</div>
+            <h2>Your footage</h2>
+          </div>
+          <span id="mediaCount" class="count-pill">0</span>
+        </div>
+        <div class="search-box">
+          <input id="mediaSearch" placeholder="AI search: product close-up…" />
+          <button id="searchBtn" title="Search footage">⌕</button>
+        </div>
+        <div id="mediaLibrary" class="media-library empty-state">
+          <div class="empty-icon">▧</div>
+          <strong>Drop in raw clips</strong>
+          <span>CutPilot samples frames, understands each shot, and builds an editable cut.</span>
+        </div>
+      </aside>
+
+      <section class="center-column">
+        <div class="stage-card">
+          <div class="stage-toolbar">
+            <div class="project-meta">
+              <span class="live-dot"></span>
+              <span id="projectTitle">Untitled cut</span>
+            </div>
+            <div class="stage-actions">
+              <button id="playBtn" class="icon-btn">▶</button>
+              <button id="stopBtn" class="icon-btn">■</button>
+              <span id="timeReadout" class="timecode">00:00 / 00:00</span>
+            </div>
+          </div>
+          <div class="preview-wrap" id="previewWrap">
+            <video id="previewVideo" playsinline preload="metadata"></video>
+            <div id="previewPlaceholder" class="preview-placeholder">
+              <div class="preview-logo">✦</div>
+              <h1>One prompt. A finished first cut.</h1>
+              <p>Load the demo footage, describe the video you want, then let the timeline build itself.</p>
+            </div>
+            <div id="textOverlay" class="video-text-overlay"></div>
+            <div id="previewBadge" class="preview-badge">AI DIRECTOR</div>
+          </div>
+        </div>
+
+        <div class="timeline-card">
+          <div class="timeline-header">
+            <div>
+              <div class="eyebrow">TIMELINE</div>
+              <h3>Editable decision list</h3>
+            </div>
+            <div class="timeline-stats">
+              <span id="clipCount">0 clips</span>
+              <span>•</span>
+              <span id="durationLabel">0.0s</span>
+            </div>
+          </div>
+          <div class="ruler" id="ruler"></div>
+          <div class="track-row">
+            <div class="track-label">V1</div>
+            <div id="videoTrack" class="track drop-zone">
+              <div class="track-empty">Your AI-generated sequence appears here</div>
+            </div>
+          </div>
+          <div class="track-row text-track-row">
+            <div class="track-label">T1</div>
+            <div id="textTrack" class="track text-track"></div>
+          </div>
+          <div id="inspector" class="inspector hidden"></div>
+        </div>
+      </section>
+
+      <aside class="panel ai-panel">
+        <div class="panel-heading ai-heading">
+          <div>
+            <div class="eyebrow">AI EDITOR</div>
+            <h2>Direct the cut</h2>
+          </div>
+          <div class="spark">✦</div>
+        </div>
+
+        <div class="prompt-card">
+          <textarea id="masterPrompt" rows="6">Create a punchy 10-second launch video. Remove the bad take, open with the strongest product shot, keep the pacing fast, add “Meet Aurora” at the start and end with “Hydrate smarter”.</textarea>
+          <div class="prompt-actions">
+            <button id="generateBtn" class="btn primary wide">✦ Generate first cut</button>
+          </div>
+        </div>
+
+        <div id="aiSummary" class="ai-summary">
+          <div class="summary-title">Creative brief</div>
+          <p>CutPilot turns visual analysis into an executable edit decision list — not just advice.</p>
+        </div>
+
+        <div class="chat-section">
+          <div class="chat-title">Chat-to-edit</div>
+          <div id="chatLog" class="chat-log">
+            <div class="message system">Try: “make the second clip 1 second shorter” or “remove the second clip”.</div>
+          </div>
+          <div class="chat-compose">
+            <input id="chatInput" placeholder="Tell CutPilot what to change…" />
+            <button id="chatSend">↑</button>
+          </div>
+        </div>
+
+        <div class="architecture-strip">
+          <div><span>01</span> Understand shots</div>
+          <div><span>02</span> Build EDL</div>
+          <div><span>03</span> Render</div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div id="renderModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-icon">◉</div>
+      <h2 id="renderTitle">Rendering your cut</h2>
+      <p id="renderMessage">CutPilot is replaying the edit into a browser-native video render.</p>
+      <div class="progress-track"><div id="renderProgress" class="progress-bar"></div></div>
+      <div id="renderPercent" class="render-percent">0%</div>
+      <button id="closeModal" class="btn ghost hidden">Close</button>
+    </div>
+  </div>
+
+  <canvas id="renderCanvas" width="960" height="540" class="hidden"></canvas>
+  <video id="renderVideo" playsinline class="hidden"></video>
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
